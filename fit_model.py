@@ -217,8 +217,14 @@ def main():
         print("usage: python3 fit_model.py <kit-dir> [output-path]")
         return 2
     kit_dir = sys.argv[1]
+    if not os.path.isdir(kit_dir):
+        print(f"error: kit directory not found: {kit_dir}")
+        return 2
     output_path = sys.argv[2] if len(sys.argv) > 2 else "model.json"
     matrix, labels = load_training_rows(kit_dir)
+    if len(labels) == 0:
+        print(f"error: no training rows found under {kit_dir}/examples/input/p*.in")
+        return 2
     booster = Booster().fit(matrix, labels)
     model = {
         "edges": [
