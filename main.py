@@ -86,7 +86,7 @@ def platform_drift(games):
     below 1 it is drifting down (quiet / dead weeks)."""
     if not games:
         return 1.0
-    n = len(games[0].get("daily_visits", []))
+    n = max(len(g.get("daily_visits", [])) for g in games)
     if n == 0:
         return 1.0
     totals = [0.0] * n
@@ -151,10 +151,11 @@ def rank(snapshot, forest):
     for g in games:
         if float(g.get("visits", 0)) >= ELIGIBLE_CAP:
             continue
-        p = forest.probability(game_features(g, drift))
-        scored.append((p, g["id"]))
-    scored.sort(key=lambda t: (-t[0], t[1]))
-    picks = [gid for p, gid in scored if p >= forest.tau][:10]
+        feats = game_features(g, drift)
+        p = forest.probability(feats)
+        scored.append((p, feats[2], g["id"]))
+    scored.sort(key=lambda t: (-t[0], -t[1], t[2]))
+    picks = [gid for p, _sl7, gid in scored if p >= forest.tau][:10]
     if not picks or (scored and scored[0][0] < forest.tau0):
         return []
     return picks
