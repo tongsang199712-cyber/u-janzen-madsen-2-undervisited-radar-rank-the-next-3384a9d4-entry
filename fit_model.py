@@ -1,14 +1,17 @@
-"""Refit the ranking model and rewrite model.json.
+"""Offline refit of the Undervisited Radar model.
 
-Offline training script (not run by the grader).  It reads the kit's 12
-public practice snapshots and their known outcomes, computes the same 15
-features main.py computes, fits a gradient-boosted tree ensemble
-(200 depth-3 trees, quantile-binned features, logistic loss), and exports
-the result as model.json: per-feature bin edges plus each tree as flat
-arrays (feature, bin threshold, left, right, leaf value).
+This script is a training tool only; the grader never runs it.  It reads
+the twelve public practice snapshots from a competition kit directory,
+labels every eligible game by whether the kit's reference outcomes say
+it broke out, computes exactly the fifteen features that main.py
+computes, and fits a gradient-boosted tree ensemble (200 depth-3 trees
+over 25 quantile bins per feature, logistic loss).  The result is
+written to model.json in the flat format main.py loads.
 
-Usage:  python3 fit_model.py <kit-dir> [out-path]
-Requires numpy; main.py itself is pure standard library.
+Usage:
+    python3 fit_model.py <kit-dir> [output-path]
+
+numpy is required here; the shipped main.py is pure standard library.
 """
 
 import glob
@@ -19,177 +22,220 @@ import sys
 
 import numpy as np
 
-NB = 25  # quantile bins per feature
+NUM_BINS = 25
+TARGET = 100000.0
 
 
-def slope_of(points):
-    if len(points) < 3:
+# --- feature computation (mirrors main.py, in numpy where handy) -----------
+
+def slope(pairs):
+    """Least-squares slope of log(value) against day; 0.0 if unsupported."""
+    if len(pairs) < 3:
         return 0.0
-    xs = np.array([p[0] for p in points], float)
-    ys = np.log([p[1] for p in points])
-    a = np.vstack([xs, np.ones_like(xs)]).T
-    return float(np.linalg.lstsq(a, ys, rcond=None)[0][0])
+    days = np.array([p[0] for p in pairs], dtype=float)
+    logs = np.log([p[1] for p in pairs])
+    design = np.vstack([days, np.ones_like(days)]).T
+    return float(np.linalg.lstsq(design, logs, rcond=None)[0][0])
 
 
-def feats(g, drift):
-    d = [float(v) for v in g["daily_visits"]]
-    act = [(i, v) for i, v in enumerate(d) if v > 0]
-    sl = slope_of(act)
-    sl7 = slope_of([(7 + i, v) for i, v in enumerate(d[-7:]) if v > 0])
-    m3 = float(np.mean(d[-3:]))
-    m7 = float(np.mean(d[-7:]))
-    need = (100000.0 - g["visits"]) / 30.0
-    first = act[0][1] if act else 0.0
+def features_of(game, drift):
+    daily = [float(v) for v in game["daily_visits"]]
+    visits = float(game["visits"])
+    need = (TARGET - visits) / 30.0
+    if need <= 0:
+        need = 1.0
+    active = [(i, v) for i, v in enumerate(daily) if v > 0]
+    whole = slope(active)
+    start = len(daily) - len(daily[-7:])
+    week = slope([(start + i, v) for i, v in enumerate(daily[-7:]) if v > 0])
+    mean3 = float(np.mean(daily[-3:]))
+    mean7 = float(np.mean(daily[-7:]))
+    first = active[0][1] if active else 0.0
     return [
-        math.log(m3 + 10) - math.log(need),
-        sl * 10,
-        sl7 * 10,
-        (sl7 - sl) * 10,
-        math.log((m3 + 10) / (m7 + 10)),
-        d[-1] / max(1.0, m3),
-        (g["favorites"] / max(1, g["visits"])) * 10,
-        (g.get("avg_session_min", 0) or 0) / 10,
-        math.log(g["days_since_release"]),
-        len(act) / 14.0,
-        math.log(first + 10) - math.log(need),
-        math.log(g["visits"] + 1) / 10,
+        math.log(mean3 + 10.0) - math.log(need),
+        whole * 10.0,
+        week * 10.0,
+        (week - whole) * 10.0,
+        math.log((mean3 + 10.0) / (mean7 + 10.0)),
+        daily[-1] / max(1.0, mean3),
+        (float(game["favorites"]) / max(1.0, visits)) * 10.0,
+        (float(game.get("avg_session_min", 0) or 0)) / 10.0,
+        math.log(max(1, int(game["days_since_release"]))),
+        len(active) / 14.0,
+        math.log(first + 10.0) - math.log(need),
+        math.log(visits + 1.0) / 10.0,
         drift,
-        math.log(d[-1] + 10) - math.log(need),
+        math.log(daily[-1] + 10.0) - math.log(need),
         1.0,
     ]
 
 
-def load(kit):
-    snaps = []
-    for path in sorted(glob.glob(os.path.join(kit, "examples/input/p*.in"))):
-        snap = json.load(open(path))
-        ref = json.load(open(os.path.join(
-            kit, "examples/reference", os.path.basename(path).replace(".in", ".out"))))
-        tot = [0.0] * 14
-        for g in snap["games"]:
-            for i, v in enumerate(g["daily_visits"]):
-                tot[i] += v
-        drift = float(np.mean(tot[-3:]) / max(1.0, np.mean(tot[:7])))
-        bo = set(ref["breakouts"])
-        X, y = [], []
-        for g in snap["games"]:
-            if g["visits"] >= 25000:
+def snapshot_drift(games):
+    totals = [0.0] * 14
+    for game in games:
+        for i, value in enumerate(game["daily_visits"]):
+            totals[i] += float(value)
+    early_mean = float(np.mean(totals[:7]))
+    if early_mean <= 0:
+        return 1.0
+    return float(np.mean(totals[-3:]) / early_mean)
+
+
+def load_training_rows(kit_dir):
+    """Collect (features, label) rows from every practice snapshot."""
+    rows_x, rows_y = [], []
+    pattern = os.path.join(kit_dir, "examples", "input", "p*.in")
+    for path in sorted(glob.glob(pattern)):
+        with open(path, encoding="utf-8-sig") as handle:
+            snapshot = json.load(handle)
+        stem = os.path.basename(path).replace(".in", ".out")
+        ref_path = os.path.join(kit_dir, "examples", "reference", stem)
+        with open(ref_path, encoding="utf-8") as handle:
+            reference = json.load(handle)
+        breakout_ids = set(reference["breakouts"])
+        drift = snapshot_drift(snapshot["games"])
+        for game in snapshot["games"]:
+            if float(game["visits"]) >= 25000:
                 continue
-            X.append(feats(g, drift))
-            y.append(1 if g["id"] in bo else 0)
-        snaps.append((np.array(X), np.array(y)))
-    return snaps
+            rows_x.append(features_of(game, drift))
+            rows_y.append(1 if game["id"] in breakout_ids else 0)
+    return np.array(rows_x), np.array(rows_y)
 
 
-class GBM:
-    def __init__(self, rounds=200, lr=0.07, depth=3, lam=1.0, minleaf=25):
-        self.rounds, self.lr, self.depth = rounds, lr, depth
-        self.lam, self.minleaf = lam, minleaf
+# --- the booster ------------------------------------------------------------
 
-    def _tree(self, xb, g, h, depth):
-        n = len(g)
-        G, H = float(g.sum()), float(h.sum())
-        node = {"val": G / (H + self.lam)}
-        if depth == 0 or n < 2 * self.minleaf:
-            return node
-        best = None
-        for j in range(xb.shape[1]):
-            col = xb[:, j]
-            gs = np.bincount(col, weights=g, minlength=NB)
-            hs = np.bincount(col, weights=h, minlength=NB)
-            ns = np.bincount(col, minlength=NB)
-            cg, ch, cn = np.cumsum(gs), np.cumsum(hs), np.cumsum(ns)
-            for t in range(NB - 1):
-                nl = cn[t]
-                nr = n - nl
-                if nl < self.minleaf or nr < self.minleaf:
+class Booster:
+    """Small exact-greedy gradient booster over pre-binned features."""
+
+    def __init__(self, rounds=200, rate=0.07, max_depth=3, reg=1.0, min_leaf=25):
+        self.rounds = rounds
+        self.rate = rate
+        self.max_depth = max_depth
+        self.reg = reg
+        self.min_leaf = min_leaf
+
+    def _grow(self, binned, grad, hess, depth):
+        total_g = float(grad.sum())
+        total_h = float(hess.sum())
+        leaf = {"value": total_g / (total_h + self.reg)}
+        count = len(grad)
+        if depth == 0 or count < 2 * self.min_leaf:
+            return leaf
+        best_gain, best_feat, best_bin = None, None, None
+        for feat in range(binned.shape[1]):
+            column = binned[:, feat]
+            g_by_bin = np.bincount(column, weights=grad, minlength=NUM_BINS)
+            h_by_bin = np.bincount(column, weights=hess, minlength=NUM_BINS)
+            n_by_bin = np.bincount(column, minlength=NUM_BINS)
+            run_g = np.cumsum(g_by_bin)
+            run_h = np.cumsum(h_by_bin)
+            run_n = np.cumsum(n_by_bin)
+            for cut in range(NUM_BINS - 1):
+                left_n = int(run_n[cut])
+                right_n = count - left_n
+                if left_n < self.min_leaf or right_n < self.min_leaf:
                     continue
-                gl, hl = float(cg[t]), float(ch[t])
-                gr, hr = G - gl, H - hl
-                gain = gl * gl / (hl + self.lam) + gr * gr / (hr + self.lam) - G * G / (H + self.lam)
-                if best is None or gain > best[0]:
-                    best = (gain, j, t)
-        if best is None or best[0] <= 1e-9:
-            return node
-        _, j, thr = best
-        m = xb[:, j] <= thr
-        node = {"j": j, "thr": int(thr),
-                "l": self._tree(xb[m], g[m], h[m], depth - 1),
-                "r": self._tree(xb[~m], g[~m], h[~m], depth - 1)}
-        return node
+                gl, hl = float(run_g[cut]), float(run_h[cut])
+                gr, hr = total_g - gl, total_h - hl
+                gain = (
+                    gl * gl / (hl + self.reg)
+                    + gr * gr / (hr + self.reg)
+                    - total_g * total_g / (total_h + self.reg)
+                )
+                if best_gain is None or gain > best_gain:
+                    best_gain, best_feat, best_bin = gain, feat, cut
+        if best_gain is None or best_gain <= 1e-9:
+            return leaf
+        goes_left = binned[:, best_feat] <= best_bin
+        return {
+            "feature": int(best_feat),
+            "bin": int(best_bin),
+            "left": self._grow(binned[goes_left], grad[goes_left], hess[goes_left], depth - 1),
+            "right": self._grow(binned[~goes_left], grad[~goes_left], hess[~goes_left], depth - 1),
+        }
 
-    def _apply(self, tree, xb):
-        out = np.empty(xb.shape[0])
-        for i, row in enumerate(xb):
-            t = tree
-            while "j" in t:
-                t = t["l"] if row[t["j"]] <= t["thr"] else t["r"]
-            out[i] = t["val"]
-        return out
+    def _predict_tree(self, tree, binned):
+        result = np.empty(binned.shape[0])
+        for row_idx, row in enumerate(binned):
+            node = tree
+            while "feature" in node:
+                node = node["left"] if row[node["feature"]] <= node["bin"] else node["right"]
+            result[row_idx] = node["value"]
+        return result
 
-    def _bin(self, X):
-        return np.array([np.searchsorted(self.qs[:, j], X[:, j])
-                         for j in range(X.shape[1])]).T.astype(np.int32)
+    def _bin_data(self, matrix):
+        columns = [
+            np.searchsorted(self.quantiles[:, j], matrix[:, j])
+            for j in range(matrix.shape[1])
+        ]
+        return np.array(columns).T.astype(np.int32)
 
-    def fit(self, X, y):
-        self.qs = np.percentile(X, np.linspace(0, 100, NB + 1)[1:-1], axis=0)
-        xb = self._bin(X)
-        p0 = np.clip(y.mean(), 1e-4, 1 - 1e-4)
-        self.f0 = math.log(p0 / (1 - p0))
-        F = np.full(len(y), self.f0)
+    def fit(self, matrix, labels):
+        cuts = np.linspace(0, 100, NUM_BINS + 1)[1:-1]
+        self.quantiles = np.percentile(matrix, cuts, axis=0)
+        binned = self._bin_data(matrix)
+        base_rate = float(np.clip(labels.mean(), 1e-4, 1 - 1e-4))
+        self.initial = math.log(base_rate / (1 - base_rate))
+        scores = np.full(len(labels), self.initial)
         self.trees = []
         for _ in range(self.rounds):
-            p = 1 / (1 + np.exp(-np.clip(F, -30, 30)))
-            g = p - y
-            h = np.maximum(p * (1 - p), 1e-4)
-            t = self._tree(xb, g, h, self.depth)
-            F = F - self.lr * self._apply(t, xb)
-            self.trees.append(t)
+            probs = 1.0 / (1.0 + np.exp(-np.clip(scores, -30, 30)))
+            grad = probs - labels
+            hess = np.maximum(probs * (1.0 - probs), 1e-4)
+            tree = self._grow(binned, grad, hess, self.max_depth)
+            scores = scores - self.rate * self._predict_tree(tree, binned)
+            self.trees.append(tree)
         return self
 
 
-def flat(tree):
-    feat, thr, left, right, val = [], [], [], [], []
+def flatten_tree(tree):
+    """Serialise a nested tree into the five flat arrays model.json uses."""
+    feat_arr, bin_arr, left_arr, right_arr, value_arr = [], [], [], [], []
 
-    def add(t):
-        i = len(val)
-        feat.append(-1)
-        thr.append(0)
-        left.append(-1)
-        right.append(-1)
-        val.append(0.0)
-        if "j" in t:
-            feat[i] = int(t["j"])
-            thr[i] = int(t["thr"])
-            left[i] = add(t["l"])
-            right[i] = add(t["r"])
+    def emit(node):
+        slot = len(value_arr)
+        feat_arr.append(-1)
+        bin_arr.append(0)
+        left_arr.append(-1)
+        right_arr.append(-1)
+        value_arr.append(0.0)
+        if "feature" in node:
+            feat_arr[slot] = int(node["feature"])
+            bin_arr[slot] = int(node["bin"])
+            left_arr[slot] = emit(node["left"])
+            right_arr[slot] = emit(node["right"])
         else:
-            val[i] = float(t["val"])
-        return i
+            value_arr[slot] = float(node["value"])
+        return slot
 
-    add(tree)
-    return [feat, thr, left, right, [round(v, 6) for v in val]]
+    emit(tree)
+    return [feat_arr, bin_arr, left_arr, right_arr, [round(v, 6) for v in value_arr]]
 
 
 def main():
-    kit = sys.argv[1]
-    out = sys.argv[2] if len(sys.argv) > 2 else "model.json"
-    snaps = load(kit)
-    X = np.vstack([s[0] for s in snaps])
-    y = np.concatenate([s[1] for s in snaps])
-    m = GBM().fit(X, y)
+    if len(sys.argv) < 2:
+        print("usage: python3 fit_model.py <kit-dir> [output-path]")
+        return 2
+    kit_dir = sys.argv[1]
+    output_path = sys.argv[2] if len(sys.argv) > 2 else "model.json"
+    matrix, labels = load_training_rows(kit_dir)
+    booster = Booster().fit(matrix, labels)
     model = {
-        "edges": [[round(float(v), 6) for v in m.qs[:, j]] for j in range(m.qs.shape[1])],
-        "f0": round(float(m.f0), 6),
-        "lr": m.lr,
+        "edges": [
+            [round(float(v), 6) for v in booster.quantiles[:, j]]
+            for j in range(booster.quantiles.shape[1])
+        ],
+        "f0": round(float(booster.initial), 6),
+        "lr": booster.rate,
         "tau": 0.15,
         "tau0": 0.35,
-        "trees": [flat(t) for t in m.trees],
+        "trees": [flatten_tree(tree) for tree in booster.trees],
     }
-    with open(out, "w") as fh:
-        json.dump(model, fh, separators=(",", ":"))
-    print("wrote", out, "trees", len(model["trees"]))
+    with open(output_path, "w", encoding="utf-8") as handle:
+        json.dump(model, handle, separators=(",", ":"))
+    print("wrote", output_path, "trees", len(model["trees"]), "rows", len(labels))
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
